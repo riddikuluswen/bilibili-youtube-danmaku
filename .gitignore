@@ -7,6 +7,8 @@ assets/create-icons.html
 node_modules/
 .output/
 .wxt/
+_work/
+发行/
 .cursor-input-socket
 DETAILS.md
 TODO.md

@@ -4,7 +4,9 @@ const permissions = ['storage', 'activeTab', 'unlimitedStorage'];
 const hostPermissions = [
     'https://api.bilibili.com/*',
     'https://www.bilibili.com/*',
-    'https://www.youtube.com/oembed*',
+    'https://www.youtube.com/*',
+    'https://i.ytimg.com/*',
+    'https://*.hdslb.com/*',
     'https://raw.githubusercontent.com/*',
     'https://pan.quark.cn/*'
 ];
@@ -12,6 +14,7 @@ const hostPermissions = [
 // See https://wxt.dev/api/config.html
 export default defineConfig({
     manifest: ({ browser }) => ({
+        ...(browser === 'chrome' ? { name: 'B2Y · 多维匹配' } : {}),
         permissions,
         host_permissions: hostPermissions,
         ...(browser === 'firefox'

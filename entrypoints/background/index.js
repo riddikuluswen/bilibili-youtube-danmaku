@@ -2,6 +2,12 @@
 
 // 导入番剧处理模块
 import { searchBilibiliBangumi, findEpisodeByNumber, getBangumiEpisodeDetail } from './bangumi.js';
+import { compareWatchCovers, fetchWatchMetadata } from './youtube-multifactor.js';
+import {
+    matchYouTubeVideo,
+    validYouTubeId,
+    YOUTUBE_MULTIFACTOR_AUTO
+} from '../../utils/youtube-multifactor.js';
 // 引入protobuf解析器和OpenCC库
 import '../../lib/protobuf-parser.js';
 import '../../lib/opencc.min.js';
@@ -11,6 +17,7 @@ export default defineBackground(() => {
     let tabPageStates = new Map(); // 存储每个标签页的页面状态
     let pendingSearchResultsByTab = new Map();
     let pendingNoMatchResultsByTab = new Map();
+    const videoWrites = new Map();
     let cleanupIntervalId = null;
 
     function getPendingPopupStorageKey(type, tabId) {
@@ -77,6 +84,27 @@ export default defineBackground(() => {
     }
 
     setTimeout(() => scheduleCleanupInterval(), 100);
+
+    async function saveVideoDanmaku(videoId, data, keepExisting) {
+        // A background download may finish after the user chooses a different source.
+        const previous = videoWrites.get(videoId) || Promise.resolve();
+        const write = previous
+            .catch(() => {})
+            .then(async () => {
+                if (keepExisting) {
+                    const existing = (await browser.storage.local.get(videoId))[videoId];
+                    if (existing?.danmakus) return existing.danmakus.length;
+                }
+                await browser.storage.local.set({ [videoId]: data });
+                return data.danmakus.length;
+            });
+        videoWrites.set(videoId, write);
+        try {
+            return await write;
+        } finally {
+            if (videoWrites.get(videoId) === write) videoWrites.delete(videoId);
+        }
+    }
 
     // 页面状态管理函数
     function getTabPageState(tabId) {
@@ -1191,6 +1219,22 @@ export default defineBackground(() => {
         return 0;
     }
 
+    function videoSearchRow(video, title, highlightRatio = 0) {
+        const pic = String(video.pic || '');
+        return {
+            bvid: video.bvid,
+            title,
+            author: video.author,
+            mid: video.mid,
+            pic: pic.startsWith('//') ? `https:${pic}` : pic,
+            play: video.play,
+            danmaku: Number(video.danmaku ?? video.dm ?? video.video_review ?? 0),
+            duration: video.duration,
+            pubdate: video.pubdate,
+            highlightRatio
+        };
+    }
+
     // 综合搜索视频（使用 search/all/v2 API）
     async function searchBilibiliVideoAllV2(keyword, options = {}) {
         try {
@@ -1219,6 +1263,7 @@ export default defineBackground(() => {
             // 发起API请求
             const response = await fetch(apiUrl, {
                 credentials: 'include',
+                signal: options.signal,
                 headers: {
                     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
                     Referer: 'https://search.bilibili.com/',
@@ -1246,7 +1291,8 @@ export default defineBackground(() => {
                     );
                     return searchBilibiliVideoAllV2(fallbackKeyword, {
                         skipBracketFallback: true,
-                        matchKeyword: matchKeyword
+                        matchKeyword,
+                        signal: options.signal
                     });
                 }
             }
@@ -1299,18 +1345,7 @@ export default defineBackground(() => {
                             cleanTitle
                         );
                         const highlightRatio = Math.max(emRatio, keywordRatio, containmentRatio);
-                        results.push({
-                            bvid: video.bvid,
-                            title: cleanTitle,
-                            author: video.author,
-                            mid: video.mid,
-                            pic: video.pic.startsWith('//') ? `https:${video.pic}` : video.pic,
-                            play: video.play,
-                            danmaku: Number(video.danmaku ?? video.dm ?? video.video_review ?? 0),
-                            duration: video.duration,
-                            pubdate: video.pubdate,
-                            highlightRatio: highlightRatio // 高亮比例，用于判断匹配度
-                        });
+                        results.push(videoSearchRow(video, cleanTitle, highlightRatio));
                     }
                 }
             }
@@ -1331,6 +1366,68 @@ export default defineBackground(() => {
                 error: error.message
             };
         }
+    }
+
+    async function searchVideosByCreator(keyword, published) {
+        try {
+            const keys = await getWbiKeys();
+            const params = { keyword, search_type: 'video', page: 1 };
+            if (published) {
+                const timestamp = published / 1000;
+                params.pubtime_begin_s = Math.floor(timestamp - 7 * 86400);
+                params.pubtime_end_s = Math.ceil(timestamp + 7 * 86400);
+            }
+            const query = encWbi(params, keys.img_key, keys.sub_key);
+            const response = await fetch(
+                `https://api.bilibili.com/x/web-interface/wbi/search/type?${query}`,
+                {
+                    credentials: 'include',
+                    signal: AbortSignal.timeout?.(6500)
+                }
+            );
+            if (!response.ok) return [];
+            const payload = await response.json();
+            if (payload.code !== 0 || !Array.isArray(payload.data?.result)) return [];
+            return payload.data.result
+                .slice(0, 20)
+                .map((video) =>
+                    videoSearchRow(
+                        video,
+                        decodeHtmlEntities(String(video.title || '').replace(/<[^>]*>/g, ''))
+                    )
+                );
+        } catch {
+            return [];
+        }
+    }
+
+    async function findYouTubeDanmakuMatch(request) {
+        if (!validYouTubeId(request.videoId))
+            return { success: false, error: '无效的 YouTube 视频 ID' };
+        const result = await matchYouTubeVideo(
+            {
+                videoId: request.videoId,
+                title: String(request.title || '').slice(0, 250),
+                author: String(request.author || '').slice(0, 120),
+                published: request.published,
+                duration: request.duration,
+                threshold: request.threshold,
+                multiMatchMode: request.multiMatchMode
+            },
+            {
+                simplify: (text) => openccConverter?.(text) ?? text,
+                metadata: fetchWatchMetadata,
+                titleSearch: async (title) => {
+                    const search = await searchBilibiliVideoAllV2(title, {
+                        signal: AbortSignal.timeout?.(8000)
+                    });
+                    return search.results || [];
+                },
+                creatorSearch: searchVideosByCreator,
+                compareCovers: compareWatchCovers
+            }
+        );
+        return { success: true, ...result };
     }
 
     // 分割标题重新搜索的辅助函数
@@ -1618,25 +1715,27 @@ export default defineBackground(() => {
                     const matchInfo = request.matchInfo || {};
                     // 保存弹幕数据
                     const storageData = {
-                        [request.youtubeVideoId]: {
-                            bvid: request.bvid,
-                            bilibili_url: `https://www.bilibili.com/video/${request.bvid}`,
-                            bilibili_title: data.title,
-                            bilibili_pic: matchInfo.pic || data.pic || '',
-                            bilibili_author: matchInfo.author || data.author || '',
-                            matchRatio:
-                                typeof matchInfo.highlightRatio === 'number'
-                                    ? matchInfo.highlightRatio
-                                    : null,
-                            matchSource: matchInfo.source || 'manual',
-                            danmakus: data.danmakus,
-                            duration: data.duration,
-                            timeOffset: 0,
-                            lastUpdate: Date.now()
-                        }
+                        bvid: request.bvid,
+                        bilibili_url: `https://www.bilibili.com/video/${request.bvid}`,
+                        bilibili_title: data.title,
+                        bilibili_pic: matchInfo.pic || data.pic || '',
+                        bilibili_author: matchInfo.author || data.author || '',
+                        matchRatio:
+                            typeof matchInfo.highlightRatio === 'number'
+                                ? matchInfo.highlightRatio
+                                : null,
+                        matchSource: matchInfo.source || 'manual',
+                        danmakus: data.danmakus,
+                        duration: data.duration,
+                        timeOffset: 0,
+                        lastUpdate: Date.now()
                     };
 
-                    await browser.storage.local.set(storageData);
+                    const count = await saveVideoDanmaku(
+                        request.youtubeVideoId,
+                        storageData,
+                        matchInfo.source === YOUTUBE_MULTIFACTOR_AUTO
+                    );
 
                     // 异步清理过期弹幕数据，不阻塞响应
                     Promise.resolve().then(() => {
@@ -1645,7 +1744,7 @@ export default defineBackground(() => {
 
                     sendResponse({
                         success: true,
-                        count: data.danmakus.length
+                        count
                     });
                 })
                 .catch((error) => {
@@ -1702,6 +1801,11 @@ export default defineBackground(() => {
                 });
 
             return true; // 保持消息通道开启
+        } else if (request.type === 'findYouTubeDanmakuMatch') {
+            findYouTubeDanmakuMatch(request).then(sendResponse, (error) => {
+                sendResponse({ success: false, error: error.message });
+            });
+            return true;
         } else if (request.type === 'searchBilibiliVideoAllV2') {
             // 综合搜索视频（使用 search/all/v2 API）
             searchBilibiliVideoAllV2(request.keyword)

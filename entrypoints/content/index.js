@@ -1,6 +1,10 @@
 import './danmaku.css';
 import { channelAssociation } from '../../utils/channelAssociation.js';
 import DanmakuEngine from '../../utils/danmaku-engine.js';
+import {
+    YOUTUBE_MULTIFACTOR_AUTO,
+    YOUTUBE_MULTIFACTOR_SEARCH
+} from '../../utils/youtube-multifactor.js';
 
 export default defineContentScript({
     matches: ['*://*.youtube.com/*'],
@@ -41,6 +45,16 @@ export default defineContentScript({
         function getVideoId() {
             const match = window.location.href.match(/[?&]v=([^&]+)/);
             return match ? match[1] : null;
+        }
+
+        function getPublishedDate(videoId) {
+            const canonical = document.querySelector('link[rel="canonical"]')?.href;
+            if (canonical?.match(/[?&]v=([A-Za-z0-9_-]{11})(?:[&#]|$)/)?.[1] !== videoId) return '';
+            return (
+                document.querySelector(
+                    'meta[itemprop="datePublished"], meta[itemprop="uploadDate"]'
+                )?.content || ''
+            );
         }
 
         function extractChannelIdFromHref(href) {
@@ -481,21 +495,6 @@ export default defineContentScript({
             return shouldForceLegacyBangumiMode(token);
         }
 
-        function getSearchResultDanmakuCount(video) {
-            const count = Number(video?.danmaku ?? video?.dm ?? 0);
-            return Number.isFinite(count) ? count : 0;
-        }
-
-        function sortResultsByDanmaku(results) {
-            return [...(results || [])].sort(
-                (a, b) => getSearchResultDanmakuCount(b) - getSearchResultDanmakuCount(a)
-            );
-        }
-
-        function getMostDanmakuResult(results) {
-            return sortResultsByDanmaku(results)[0] || null;
-        }
-
         function buildYouTubeMatchInfo(video, source = 'search') {
             if (!video) return { source };
 
@@ -753,8 +752,13 @@ export default defineContentScript({
             return autoSearchAndDownloadDanmakuByTitle(token, settings);
         }
 
-        async function downloadMatchedDanmaku(searchResult, videoId, youtubeVideoDuration, source) {
-            if (!searchResult?.bvid || !videoId) {
+        async function downloadMatchedDanmaku(searchResult, videoId, youtubeVideoDuration, token) {
+            if (
+                !searchResult?.bvid ||
+                !videoId ||
+                getVideoId() !== videoId ||
+                !isCurrentVideoContext(token, videoId)
+            ) {
                 return false;
             }
 
@@ -763,9 +767,10 @@ export default defineContentScript({
                 bvid: searchResult.bvid,
                 youtubeVideoId: videoId,
                 youtubeVideoDuration: youtubeVideoDuration,
-                matchInfo: buildYouTubeMatchInfo(searchResult, source)
+                matchInfo: buildYouTubeMatchInfo(searchResult, YOUTUBE_MULTIFACTOR_AUTO)
             });
 
+            if (getVideoId() !== videoId || !isCurrentVideoContext(token, videoId)) return false;
             if (downloadResponse.success) {
                 console.log(`自动下载弹幕成功: ${downloadResponse.count} 条`);
 
@@ -788,6 +793,7 @@ export default defineContentScript({
 
         async function autoSearchAndDownloadDanmakuByTitle(token, settings = {}) {
             try {
+                if (settings.enabled === false) return false;
                 const videoId = getVideoId();
                 if (!videoId) {
                     console.log('无法获取视频ID，跳过新版自动检测');
@@ -814,72 +820,44 @@ export default defineContentScript({
                     youtubeVideoDuration
                 });
 
-                const searchResponse = await browser.runtime.sendMessage({
-                    type: 'searchBilibiliVideoAllV2',
-                    keyword: videoTitle
+                const channel = getChannelInfoSnapshot();
+                const match = await browser.runtime.sendMessage({
+                    type: 'findYouTubeDanmakuMatch',
+                    videoId,
+                    title: videoTitle,
+                    author: channel.channelName,
+                    published: getPublishedDate(videoId),
+                    duration: youtubeVideoDuration,
+                    threshold: settings.youtubeMatchThreshold,
+                    multiMatchMode: settings.youtubeMultiMatchMode
                 });
 
-                if (!isCurrentVideoContext(token, videoId)) {
+                if (getVideoId() !== videoId || !isCurrentVideoContext(token, videoId)) {
                     return false;
                 }
 
-                if (!searchResponse.success || !searchResponse.results?.length) {
-                    console.log('新版标题搜索未找到B站视频');
-                    return false;
-                }
-
-                const results = sortResultsByDanmaku(searchResponse.results);
-                const matchThreshold = (settings.youtubeMatchThreshold || 90) / 100;
-                const matchedResults = results.filter(
-                    (result) => (result.highlightRatio || 0) >= matchThreshold
-                );
-
-                if (matchedResults.length === 1) {
-                    console.log(
-                        `新版标题搜索仅 1 个结果达到 ${Math.round(matchThreshold * 100)}%，自动下载弹幕`
-                    );
+                if (!match.success) return false;
+                if (match.selected) {
                     return downloadMatchedDanmaku(
-                        matchedResults[0],
+                        match.selected,
                         videoId,
                         youtubeVideoDuration,
-                        'youtube-title-auto'
+                        token
                     );
                 }
-
-                if (matchedResults.length > 1) {
-                    const multiMatchMode = settings.youtubeMultiMatchMode || 'mostDanmaku';
-
-                    if (multiMatchMode === 'mostDanmaku') {
-                        const autoDownloadResult = getMostDanmakuResult(matchedResults);
-                        console.log(
-                            `新版标题搜索 ${matchedResults.length} 个结果达到 ${Math.round(matchThreshold * 100)}%，按 danmaku 字段选择弹幕最多结果: ${autoDownloadResult.bvid}, ${getSearchResultDanmakuCount(autoDownloadResult)} 条`
-                        );
-                        return downloadMatchedDanmaku(
-                            autoDownloadResult,
-                            videoId,
-                            youtubeVideoDuration,
-                            'youtube-title-auto'
-                        );
-                    }
-
-                    console.log(
-                        `新版标题搜索 ${matchedResults.length} 个结果达到 ${Math.round(matchThreshold * 100)}%，交由 Popup 选择`
-                    );
-                    browser.runtime.sendMessage({
+                if (match.choices?.length) {
+                    await browser.runtime.sendMessage({
                         type: 'showMultipleResults',
-                        results: results,
+                        results: match.choices,
                         youtubeVideoId: videoId,
-                        channelInfo: currentPageInfo?.channel || { success: false },
-                        videoTitle: videoTitle,
-                        source: 'youtube-title-search',
+                        channelInfo: channel,
+                        videoTitle,
+                        source: YOUTUBE_MULTIFACTOR_SEARCH,
                         matchMode: 'title-search'
                     });
                     return true;
                 }
 
-                console.log(
-                    `新版标题搜索没有结果达到 ${Math.round(matchThreshold * 100)}%，不自动下载`
-                );
                 return false;
             } catch (error) {
                 console.error('新版标题搜索自动检测失败:', error);
@@ -1204,6 +1182,9 @@ export default defineContentScript({
                 channel: { success: false },
                 videoTitle: getVideoTitle(),
                 videoId,
+                author: getChannelInfoSnapshot().channelName,
+                published: getPublishedDate(videoId),
+                duration: document.querySelector('video')?.duration,
                 timestamp: Date.now(),
                 url: window.location.href,
                 matchMode: 'title-search'

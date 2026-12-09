@@ -1,5 +1,9 @@
 // 引入频道关联管理工具
 import { channelAssociation, ChannelAssociationManager } from '../../utils/channelAssociation.js';
+import {
+    YOUTUBE_MULTIFACTOR_AUTO,
+    YOUTUBE_MULTIFACTOR_SEARCH
+} from '../../utils/youtube-multifactor.js';
 
 // 获取当前标签页信息
 async function getCurrentTab() {
@@ -1506,7 +1510,10 @@ function displaySearchResults(results, youtubeVideoId, noMatchData = null, optio
     const searchList = document.getElementById('search-list');
 
     searchResults.style.display = 'block';
-    currentYouTubeSearchResults = sortResultsByDanmaku(results);
+    currentYouTubeSearchResults =
+        options.source === YOUTUBE_MULTIFACTOR_SEARCH
+            ? results || []
+            : sortResultsByDanmaku(results);
 
     if (currentYouTubeSearchResults.length === 0) {
         searchStatus.textContent = '未找到匹配的视频';
@@ -1636,13 +1643,40 @@ async function searchYouTubeTitleDanmaku(options = {}) {
 
         if (!silent) showStatus('正在搜索B站视频...', 'loading');
 
-        const searchResponse = await browser.runtime.sendMessage({
-            type: 'searchBilibiliVideoAllV2',
-            keyword: keyword
-        });
+        let searchResponse;
+        if (autoHandle) {
+            const { danmakuSettings: settings = {} } =
+                await browser.storage.local.get('danmakuSettings');
+            searchResponse = await browser.runtime.sendMessage({
+                type: 'findYouTubeDanmakuMatch',
+                videoId: youtubeVideoId,
+                title: pageInfo?.videoTitle || keyword,
+                author: pageInfo?.author,
+                published: pageInfo?.published,
+                duration: pageInfo?.duration,
+                threshold: settings.youtubeMatchThreshold,
+                multiMatchMode: settings.youtubeMultiMatchMode
+            });
+        } else {
+            searchResponse = await browser.runtime.sendMessage({
+                type: 'searchBilibiliVideoAllV2',
+                keyword
+            });
+        }
 
         if (searchResponse.success) {
-            const results = sortResultsByDanmaku(searchResponse.results || []);
+            if (autoHandle && searchResponse.selected) {
+                const selected = searchResponse.selected;
+                return downloadDanmakuFromBV(
+                    selected.bvid,
+                    youtubeVideoId,
+                    buildYouTubeMatchInfo(selected, YOUTUBE_MULTIFACTOR_AUTO)
+                );
+            }
+            const results =
+                autoHandle && searchResponse.choices?.length
+                    ? searchResponse.choices
+                    : searchResponse.results || [];
             const noMatchData = {
                 youtubeVideoId,
                 channelInfo: pageInfo?.channel || { success: false },
@@ -1650,38 +1684,8 @@ async function searchYouTubeTitleDanmaku(options = {}) {
                 matchMode: 'title-search'
             };
 
-            if (autoHandle && results.length > 0) {
-                const settingsResult = await browser.storage.local.get('danmakuSettings');
-                const settings = settingsResult.danmakuSettings || {};
-                const matchThreshold = (settings.youtubeMatchThreshold || 90) / 100;
-                const matchedResults = results.filter(
-                    (result) => (result.highlightRatio || 0) >= matchThreshold
-                );
-
-                if (matchedResults.length === 1) {
-                    const autoDownloadResult = matchedResults[0];
-                    return downloadDanmakuFromBV(
-                        autoDownloadResult.bvid,
-                        youtubeVideoId,
-                        buildYouTubeMatchInfo(autoDownloadResult, 'youtube-title-auto')
-                    );
-                }
-
-                if (matchedResults.length > 1) {
-                    const multiMatchMode = settings.youtubeMultiMatchMode || 'mostDanmaku';
-                    if (multiMatchMode === 'mostDanmaku') {
-                        const autoDownloadResult = sortResultsByDanmaku(matchedResults)[0];
-                        return downloadDanmakuFromBV(
-                            autoDownloadResult.bvid,
-                            youtubeVideoId,
-                            buildYouTubeMatchInfo(autoDownloadResult, 'youtube-title-auto')
-                        );
-                    }
-                }
-            }
-
             displaySearchResults(results, youtubeVideoId, noMatchData, {
-                source: 'youtube-title-manual'
+                source: autoHandle ? YOUTUBE_MULTIFACTOR_SEARCH : 'youtube-title-manual'
             });
             if (!silent) showStatus(`找到 ${results.length} 个相关视频`, 'info');
             return true;
