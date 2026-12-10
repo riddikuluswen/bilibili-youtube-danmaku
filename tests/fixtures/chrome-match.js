@@ -1,5 +1,4 @@
 async () => {
-    await chrome.storage.local.set({ danmakuSettings: { enabled: false } });
     const original = {
         bvid: 'BV1NGZtBwELa',
         title: '歐洲經濟觀察',

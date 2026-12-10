@@ -27,9 +27,21 @@ async def fixture_page(route):
 
 
 async def verify(context):
-    worker = context.service_workers[0] if context.service_workers else await context.wait_for_event("serviceworker")
+    def is_match_worker(worker):
+        return worker.url.startswith("chrome-extension://") and worker.url.endswith("/background.js")
+
+    worker = next((item for item in context.service_workers if is_match_worker(item)), None)
+    if not worker:
+        worker = await context.wait_for_event("serviceworker", predicate=is_match_worker)
+    print("Testing packaged worker", worker.url, flush=True)
     await worker.evaluate((HERE / "fixtures/chrome-match.js").read_text())
     await context.route("**/*", fixture_page)
+    popup_url = worker.url.rsplit("/", 1)[0] + "/popup.html"
+    bootstrap = await context.new_page()
+    await bootstrap.goto(popup_url)
+    await bootstrap.wait_for_function("Boolean(chrome.storage?.local)")
+    await bootstrap.evaluate("chrome.storage.local.set({danmakuSettings:{enabled:false}})")
+    await bootstrap.close()
     watch = await context.new_page()
     await watch.goto(WATCH)
     popup = await context.new_page()
@@ -41,7 +53,7 @@ async def verify(context):
             chrome.tabs.query = (opts, ...rest) => query(opts.active ? {url: 'https://www.youtube.com/watch*'} : opts, ...rest);
         }
     """)
-    await popup.goto(worker.url.rsplit("/", 1)[0] + "/popup.html")
+    await popup.goto(popup_url)
     await popup.locator("#youtube-search-input").fill("欧洲经济观察")
     await popup.locator("#youtube-creator-input").fill("小林說")
     await popup.locator("#youtube-search-btn").click()
@@ -65,7 +77,7 @@ async def verify(context):
     assert await worker.evaluate("segmentCids") == ["22"]
     manual = await send(dict(download, bvid=REPOST, matchInfo=dict(source="youtube-title-manual")))
     assert manual["success"], manual
-    await worker.evaluate("(id) => chrome.storage.local.remove(id)", VIDEO)
+    await popup.evaluate("(id) => chrome.storage.local.remove(id)", VIDEO)
     remembered = (await send(reference))["selected"]
     assert remembered["remembered"] and remembered["bvid"] == REPOST
     assert (await send(dict(type="resetYouTubeSource", videoId=VIDEO)))["success"]
