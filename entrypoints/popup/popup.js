@@ -1,6 +1,11 @@
 // 引入频道关联管理工具
 import { channelAssociation, ChannelAssociationManager } from '../../utils/channelAssociation.js';
 import {
+    buildYouTubeMatchInfo,
+    DEFAULT_TITLE_THRESHOLD,
+    manualSourceKey,
+    publicationTime,
+    savedUserChoice,
     YOUTUBE_MULTIFACTOR_AUTO,
     YOUTUBE_MULTIFACTOR_SEARCH
 } from '../../utils/youtube-multifactor.js';
@@ -112,20 +117,6 @@ function sortResultsByDanmaku(results) {
     return [...(results || [])].sort(
         (a, b) => getSearchResultDanmakuCount(b) - getSearchResultDanmakuCount(a)
     );
-}
-
-function buildYouTubeMatchInfo(video, source = 'manual-select') {
-    if (!video) return { source };
-
-    return {
-        source,
-        bvid: video.bvid,
-        title: video.title,
-        author: video.author,
-        pic: video.pic,
-        duration: video.duration,
-        highlightRatio: video.highlightRatio
-    };
 }
 
 // 将AV ID转换为BV ID
@@ -544,7 +535,8 @@ async function saveSettings() {
         weightThreshold: parseInt(document.getElementById('weight-threshold').value),
         youtubeMatchMode: getYouTubeMatchMode(),
         youtubeMatchThreshold:
-            parseInt(document.getElementById('youtube-match-threshold')?.value) || 90,
+            parseInt(document.getElementById('youtube-match-threshold')?.value) ||
+            DEFAULT_TITLE_THRESHOLD,
         youtubeMultiMatchMode: getYouTubeMultiMatchMode()
     };
 
@@ -573,7 +565,7 @@ async function loadSettings() {
         displayAreaPercentage: 100,
         weightThreshold: 5,
         youtubeMatchMode: 'autoDownload',
-        youtubeMatchThreshold: 90,
+        youtubeMatchThreshold: DEFAULT_TITLE_THRESHOLD,
         youtubeMultiMatchMode: 'mostDanmaku'
     };
     const settings = {
@@ -596,7 +588,8 @@ async function loadSettings() {
     document.getElementById('track-spacing').value = settings.trackSpacing || 8;
     setDisplayAreaValue(settings.displayAreaPercentage || 100);
     document.getElementById('weight-threshold').value = settings.weightThreshold ?? 5;
-    document.getElementById('youtube-match-threshold').value = settings.youtubeMatchThreshold || 90;
+    document.getElementById('youtube-match-threshold').value =
+        settings.youtubeMatchThreshold || DEFAULT_TITLE_THRESHOLD;
 
     document.querySelectorAll('.youtube-match-mode-btn').forEach((btn) => {
         btn.classList.toggle(
@@ -667,12 +660,6 @@ async function downloadDanmaku() {
         return;
     }
 
-    const bvid = parseBilibiliUrl(url);
-    if (!bvid) {
-        showStatus('无效的B站视频链接', 'error');
-        return;
-    }
-
     const tab = await getCurrentTab();
     if (!tab || !tab.url.includes('youtube.com/watch')) {
         showStatus('请在YouTube视频页面使用', 'error');
@@ -690,6 +677,11 @@ async function downloadDanmaku() {
     showStatus('正在获取弹幕数据...', 'loading');
 
     try {
+        const source = await browser.runtime.sendMessage({
+            type: 'resolveYouTubeBiliSource',
+            input: url
+        });
+        if (!source?.success) throw new Error(source?.error || '无法读取 B 站视频链接');
         // 获取YouTube视频长度
         let youtubeVideoDuration = null;
         try {
@@ -707,11 +699,12 @@ async function downloadDanmaku() {
         // 发送消息给background script下载弹幕
         const response = await browser.runtime.sendMessage({
             type: 'downloadDanmaku',
-            bvid: bvid,
+            bvid: source.bvid,
             youtubeVideoId: youtubeVideoId,
             youtubeVideoDuration: youtubeVideoDuration,
             matchInfo: {
                 source: 'manual',
+                page: source.page,
                 highlightRatio: 1
             }
         });
@@ -753,7 +746,11 @@ async function checkCurrentPageDanmaku() {
     }
 
     // 检查是否已有弹幕数据
-    const result = await browser.storage.local.get(youtubeVideoId);
+    const key = manualSourceKey(youtubeVideoId);
+    const result = await browser.storage.local.get([youtubeVideoId, key]);
+    document.getElementById('youtube-reset-source').hidden = !(
+        result[key] || savedUserChoice(youtubeVideoId, result[youtubeVideoId])
+    );
     if (result[youtubeVideoId] && result[youtubeVideoId].danmakus) {
         const data = result[youtubeVideoId];
         renderYouTubeMatchedVideo(data);
@@ -1510,10 +1507,13 @@ function displaySearchResults(results, youtubeVideoId, noMatchData = null, optio
     const searchList = document.getElementById('search-list');
 
     searchResults.style.display = 'block';
-    currentYouTubeSearchResults =
-        options.source === YOUTUBE_MULTIFACTOR_SEARCH
-            ? results || []
-            : sortResultsByDanmaku(results);
+    currentYouTubeSearchResults = [
+        YOUTUBE_MULTIFACTOR_SEARCH,
+        'youtube-title-manual',
+        'youtube-creator-manual'
+    ].includes(options.source)
+        ? results || []
+        : sortResultsByDanmaku(results);
 
     if (currentYouTubeSearchResults.length === 0) {
         searchStatus.textContent = '未找到匹配的视频';
@@ -1534,6 +1534,13 @@ function displaySearchResults(results, youtubeVideoId, noMatchData = null, optio
             ...currentYouTubeSearchResults.map((video, index) => {
                 const isCurrentSelection = video.bvid === currentYouTubeSelectedBvid;
                 const coverChildren = [createImageElement(video.pic || '', '视频封面')];
+                const info = ['UP: ' + (video.author || '未知'), video.duration || '未知时长'];
+                const date = publicationTime(video.pubdate);
+                if (options.source === 'youtube-creator-manual' && date)
+                    info.push(new Date(date).toLocaleDateString('zh-CN'));
+                else if (options.source !== 'youtube-creator-manual')
+                    info.push('匹配' + Math.round((video.highlightRatio || 0) * 100) + '%');
+                info.push('弹幕' + getSearchResultDanmakuCount(video));
 
                 if (isCurrentSelection) {
                     coverChildren.push(
@@ -1575,7 +1582,7 @@ function displaySearchResults(results, youtubeVideoId, noMatchData = null, optio
                             }),
                             createElement('div', {
                                 className: 'search-item-info',
-                                textContent: `UP: ${video.author || '未知'} · ${video.duration || '未知时长'} · 匹配${Math.round((video.highlightRatio || 0) * 100)}% · 弹幕${getSearchResultDanmakuCount(video)}`
+                                textContent: info.join(' · ')
                             })
                         ])
                     ]
@@ -1616,8 +1623,10 @@ function displaySearchResults(results, youtubeVideoId, noMatchData = null, optio
     }
 }
 
+let youtubeSearchRevision = 0;
 async function searchYouTubeTitleDanmaku(options = {}) {
-    const { autoHandle = false, silent = false } = options;
+    const { autoHandle = false, silent = false, searchMode = 'title' } = options;
+    const revision = ++youtubeSearchRevision;
 
     try {
         const tab = await getCurrentTab();
@@ -1630,13 +1639,18 @@ async function searchYouTubeTitleDanmaku(options = {}) {
         const youtubeVideoId = pageInfo?.videoId || getYouTubeVideoId(tab.url);
         const searchInput = document.getElementById('youtube-search-input');
         const keyword = (searchInput?.value || pageInfo?.videoTitle || '').trim();
+        const preferredCreator = document.getElementById('youtube-creator-input').value.trim();
 
         if (!youtubeVideoId) {
             if (!silent) showStatus('无法获取YouTube视频ID', 'error');
             return false;
         }
 
-        if (!keyword) {
+        if (searchMode === 'creator' && !preferredCreator) {
+            if (!silent) showStatus('请输入 UP 主名称', 'error');
+            return false;
+        }
+        if (searchMode !== 'creator' && !keyword) {
             if (!silent) showStatus('请输入搜索关键词', 'error');
             return false;
         }
@@ -1651,7 +1665,7 @@ async function searchYouTubeTitleDanmaku(options = {}) {
                 type: 'findYouTubeDanmakuMatch',
                 videoId: youtubeVideoId,
                 title: pageInfo?.videoTitle || keyword,
-                author: pageInfo?.author,
+                author: pageInfo?.author || pageInfo?.channel?.channelName,
                 published: pageInfo?.published,
                 duration: pageInfo?.duration,
                 threshold: settings.youtubeMatchThreshold,
@@ -1659,11 +1673,24 @@ async function searchYouTubeTitleDanmaku(options = {}) {
             });
         } else {
             searchResponse = await browser.runtime.sendMessage({
-                type: 'searchBilibiliVideoAllV2',
-                keyword
+                type: 'searchYouTubeCandidates',
+                videoId: youtubeVideoId,
+                title: keyword,
+                preferredCreator,
+                searchMode,
+                author: pageInfo?.author || pageInfo?.channel?.channelName,
+                published: pageInfo?.published,
+                duration: pageInfo?.duration
             });
         }
 
+        const current = await getCurrentTab();
+        if (
+            revision !== youtubeSearchRevision ||
+            current?.id !== tab.id ||
+            getYouTubeVideoId(current.url || '') !== youtubeVideoId
+        )
+            return false;
         if (searchResponse.success) {
             if (autoHandle && searchResponse.selected) {
                 const selected = searchResponse.selected;
@@ -1685,7 +1712,11 @@ async function searchYouTubeTitleDanmaku(options = {}) {
             };
 
             displaySearchResults(results, youtubeVideoId, noMatchData, {
-                source: autoHandle ? YOUTUBE_MULTIFACTOR_SEARCH : 'youtube-title-manual'
+                source: autoHandle
+                    ? YOUTUBE_MULTIFACTOR_SEARCH
+                    : searchMode === 'creator'
+                      ? 'youtube-creator-manual'
+                      : 'youtube-title-manual'
             });
             if (!silent) showStatus(`找到 ${results.length} 个相关视频`, 'info');
             return true;
@@ -1695,7 +1726,8 @@ async function searchYouTubeTitleDanmaku(options = {}) {
         return false;
     } catch (error) {
         console.error('YouTube 标题搜索失败:', error);
-        if (!silent) showStatus('搜索失败：' + error.message, 'error');
+        if (!silent && revision === youtubeSearchRevision)
+            showStatus('搜索失败：' + error.message, 'error');
         return false;
     }
 }
@@ -1952,7 +1984,10 @@ async function downloadDanmakuFromBV(bvid, youtubeVideoId = null, matchInfo = nu
         }
 
         // 验证当前确实在YouTube视频页面
-        if (!tab.url.includes('youtube.com/watch')) {
+        if (
+            !tab.url.includes('youtube.com/watch') ||
+            getYouTubeVideoId(tab.url) !== youtubeVideoId
+        ) {
             showStatus('请在YouTube视频页面使用此功能', 'error');
             return;
         }
@@ -2154,6 +2189,33 @@ function attachToggleAnimationHandlers(inputEl) {
 }
 
 function bindYouTubeUIEvents() {
+    const reset = document.getElementById('youtube-reset-source');
+    reset.onclick = async () => {
+        const tab = await getCurrentTab();
+        const videoId = getYouTubeVideoId(tab?.url || '');
+        if (!videoId) return;
+        reset.disabled = true;
+        try {
+            const result = await browser.runtime.sendMessage({
+                type: 'resetYouTubeSource',
+                videoId
+            });
+            if (!result?.success) throw new Error(result?.error || '未能重置选源');
+            reset.hidden = true;
+            await checkCurrentPageDanmaku();
+            const reply = await browser.tabs.sendMessage(tab.id, {
+                type: 'rematchYouTubeVideo',
+                videoId
+            });
+            if (reply?.matched) await checkCurrentPageDanmaku();
+            else if (!(await checkPendingSearchResults()))
+                showStatus('已恢复自动匹配，可手动搜索其他来源', 'info');
+        } catch (error) {
+            showStatus(error.message, 'error');
+        } finally {
+            reset.disabled = false;
+        }
+    };
     const viewBilibiliBtn = document.getElementById('youtube-view-bilibili-btn');
     if (viewBilibiliBtn && !viewBilibiliBtn.hasAttribute('data-bound')) {
         viewBilibiliBtn.setAttribute('data-bound', 'true');
@@ -2188,10 +2250,19 @@ function bindYouTubeUIEvents() {
     }
 
     const searchInput = document.getElementById('youtube-search-input');
+    const creatorBtn = document.getElementById('youtube-creator-btn');
+    if (creatorBtn && !creatorBtn.hasAttribute('data-bound')) {
+        creatorBtn.setAttribute('data-bound', 'true');
+        const searchCreator = () => searchYouTubeTitleDanmaku({ searchMode: 'creator' });
+        creatorBtn.addEventListener('click', searchCreator);
+        document.getElementById('youtube-creator-input').addEventListener('keydown', (event) => {
+            if (event.key === 'Enter' && !event.isComposing) searchCreator();
+        });
+    }
     if (searchInput && !searchInput.hasAttribute('data-bound')) {
         searchInput.setAttribute('data-bound', 'true');
         searchInput.addEventListener('keydown', (event) => {
-            if (event.key === 'Enter') {
+            if (event.key === 'Enter' && !event.isComposing) {
                 searchYouTubeTitleDanmaku();
             }
         });

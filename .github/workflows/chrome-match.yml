@@ -1,0 +1,43 @@
+name: Build Chrome extension
+
+on:
+    push:
+        branches: ['codex/chrome-iphone-match-parity']
+    workflow_dispatch:
+
+permissions:
+    contents: read
+
+jobs:
+    chrome:
+        runs-on: ubuntu-latest
+        timeout-minutes: 15
+        steps:
+            - uses: actions/checkout@v4
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 22
+                  cache: npm
+            - run: npm ci
+            - name: Test YouTube matching
+              run: node --test tests/*.test.mjs
+            - run: npm run build:chrome
+            - name: Exercise the packaged popup and service worker in Chromium
+              run: |
+                  python3 -m venv "$RUNNER_TEMP/b2y-browser"
+                  source "$RUNNER_TEMP/b2y-browser/bin/activate"
+                  pip install --disable-pip-version-check playwright==1.56.0
+                  playwright install --with-deps chromium
+                  python tests/chrome-match-smoke.py
+            - name: Check extension files
+              working-directory: .output/chrome-mv3
+              run: |
+                  test -s popup.html
+                  node -e "const m = require('./manifest.json'); if (m.manifest_version !== 3 || !require('node:fs').existsSync(m.background.service_worker)) process.exit(1)"
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: B2Y-Chrome-${{ github.sha }}
+                  path: .output/chrome-mv3/
+                  include-hidden-files: true
+                  if-no-files-found: error
+                  retention-days: 30

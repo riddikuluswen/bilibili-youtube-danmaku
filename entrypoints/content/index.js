@@ -2,6 +2,7 @@ import './danmaku.css';
 import { channelAssociation } from '../../utils/channelAssociation.js';
 import DanmakuEngine from '../../utils/danmaku-engine.js';
 import {
+    buildYouTubeMatchInfo,
     YOUTUBE_MULTIFACTOR_AUTO,
     YOUTUBE_MULTIFACTOR_SEARCH
 } from '../../utils/youtube-multifactor.js';
@@ -493,20 +494,6 @@ export default defineContentScript({
             }
 
             return shouldForceLegacyBangumiMode(token);
-        }
-
-        function buildYouTubeMatchInfo(video, source = 'search') {
-            if (!video) return { source };
-
-            return {
-                source,
-                bvid: video.bvid,
-                title: video.title,
-                author: video.author,
-                pic: video.pic,
-                duration: video.duration,
-                highlightRatio: video.highlightRatio
-            };
         }
 
         // 查找视频容器
@@ -1405,8 +1392,16 @@ export default defineContentScript({
                 const video = document.querySelector('video');
                 sendResponse({ duration: video ? video.duration : null });
                 return true;
+            } else if (request.type === 'rematchYouTubeVideo' && request.videoId === getVideoId()) {
+                danmakuEngine?.loadDanmakus([]);
+                autoCheckAndDownloadDanmaku(activeInitToken).then(
+                    (matched) => sendResponse({ matched }),
+                    () => sendResponse({ matched: false })
+                );
+                return true;
             } else if (request.type === 'loadDanmaku') {
-                loadDanmakuForVideo(request.youtubeVideoId);
+                if (request.youtubeVideoId === getVideoId())
+                    loadDanmakuForVideo(request.youtubeVideoId);
             } else if (request.type === 'seekToTime') {
                 const video = document.querySelector('video');
                 if (video) {

@@ -16,7 +16,7 @@ export default defineConfig({
     manifest: ({ browser }) => ({
         ...(browser === 'chrome' ? { name: 'B2Y · 多维匹配' } : {}),
         permissions,
-        host_permissions: hostPermissions,
+        host_permissions: [...hostPermissions, 'https://b23.tv/*'],
         ...(browser === 'firefox'
             ? {
                   browser_specific_settings: {

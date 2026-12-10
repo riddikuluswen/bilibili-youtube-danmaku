@@ -2,9 +2,20 @@
 
 // 导入番剧处理模块
 import { searchBilibiliBangumi, findEpisodeByNumber, getBangumiEpisodeDetail } from './bangumi.js';
-import { compareWatchCovers, fetchWatchMetadata } from './youtube-multifactor.js';
 import {
+    compareWatchCovers,
+    creatorArchive,
+    fetchWatchMetadata,
+    resolveBiliSource
+} from './youtube-multifactor.js';
+import {
+    CREATOR_WINDOW_DAYS,
     matchYouTubeVideo,
+    manualSourceKey,
+    RESTORED_YOUTUBE_SOURCE,
+    savedUserChoice,
+    searchYouTubeCandidates,
+    selectVideoPage,
     validYouTubeId,
     YOUTUBE_MULTIFACTOR_AUTO
 } from '../../utils/youtube-multifactor.js';
@@ -18,6 +29,7 @@ export default defineBackground(() => {
     let pendingSearchResultsByTab = new Map();
     let pendingNoMatchResultsByTab = new Map();
     const videoWrites = new Map();
+    const pendingChoices = new Map();
     let cleanupIntervalId = null;
 
     function getPendingPopupStorageKey(type, tabId) {
@@ -85,25 +97,43 @@ export default defineBackground(() => {
 
     setTimeout(() => scheduleCleanupInterval(), 100);
 
-    async function saveVideoDanmaku(videoId, data, keepExisting) {
-        // A background download may finish after the user chooses a different source.
+    async function withVideoWrite(videoId, operation) {
         const previous = videoWrites.get(videoId) || Promise.resolve();
-        const write = previous
-            .catch(() => {})
-            .then(async () => {
-                if (keepExisting) {
-                    const existing = (await browser.storage.local.get(videoId))[videoId];
-                    if (existing?.danmakus) return existing.danmakus.length;
-                }
-                await browser.storage.local.set({ [videoId]: data });
-                return data.danmakus.length;
-            });
+        const write = previous.catch(() => {}).then(operation);
         videoWrites.set(videoId, write);
         try {
             return await write;
         } finally {
             if (videoWrites.get(videoId) === write) videoWrites.delete(videoId);
         }
+    }
+
+    function saveVideoDanmaku(videoId, data, choiceToken) {
+        return withVideoWrite(videoId, async () => {
+            if (choiceToken && pendingChoices.get(videoId) !== choiceToken)
+                throw new Error('已切换到其他选源');
+            const key = manualSourceKey(videoId);
+            if (
+                data.matchSource === YOUTUBE_MULTIFACTOR_AUTO ||
+                data.matchSource === RESTORED_YOUTUBE_SOURCE
+            ) {
+                const state = await browser.storage.local.get([videoId, key]);
+                const preferred = state[key];
+                if (data.matchSource === YOUTUBE_MULTIFACTOR_AUTO && preferred)
+                    throw new Error('这条视频已手动选源');
+                if (
+                    data.matchSource === RESTORED_YOUTUBE_SOURCE &&
+                    (preferred?.bvid !== data.bvid || preferred?.page !== data.page)
+                )
+                    throw new Error('这条视频的手动选源已变更');
+                if (state[videoId]?.danmakus) return state[videoId].danmakus.length;
+            }
+            const choice = savedUserChoice(videoId, data);
+            await browser.storage.local.set(
+                choice ? { [videoId]: data, [key]: choice } : { [videoId]: data }
+            );
+            return data.danmakus.length;
+        });
     }
 
     // 页面状态管理函数
@@ -502,23 +532,22 @@ export default defineBackground(() => {
     }
 
     // 获取视频信息
-    async function getVideoInfo(bvid) {
-        const response = await fetch(`https://api.bilibili.com/x/web-interface/view?bvid=${bvid}`, {
-            credentials: 'include'
+    async function getVideoDetails(id, byAid = false) {
+        const query = new URLSearchParams(byAid ? { aid: id } : { bvid: id });
+        const response = await fetch(`https://api.bilibili.com/x/web-interface/view?${query}`, {
+            credentials: 'include',
+            signal: AbortSignal.timeout?.(6500)
         });
         const data = await response.json();
 
         if (data.code !== 0) throw new Error(`获取视频信息失败: ${data.message}`);
-        if (!data.data?.aid || !data.data?.cid) throw new Error('无法获取视频信息');
-
-        return {
-            aid: data.data.aid,
-            cid: data.data.cid,
-            duration: data.data.duration,
-            title: data.data.title,
-            pic: data.data.pic || '',
-            author: data.data.owner?.name || ''
-        };
+        if (
+            !data.data?.aid ||
+            (!byAid && data.data.bvid !== id) ||
+            !(data.data.cid || data.data.pages?.[0]?.cid)
+        )
+            throw new Error('无法获取视频信息');
+        return data.data;
     }
 
     // 获取单个分段的弹幕
@@ -786,13 +815,28 @@ export default defineBackground(() => {
     }
 
     // 下载所有弹幕
-    async function downloadAllDanmaku(bvid, youtubeVideoDuration) {
+    async function downloadAllDanmaku(bvid, youtubeVideoDuration, matchInfo) {
         try {
             // 1. 获取WBI Keys
             const wbiKeys = await getWbiKeys();
 
             // 2. 获取视频信息
-            const { cid, duration, aid, title, pic, author } = await getVideoInfo(bvid);
+            const details = await getVideoDetails(bvid);
+            const { aid, title, pic } = details;
+            const author = details.owner?.name || '';
+            const referenceDuration =
+                Number.isFinite(youtubeVideoDuration) && youtubeVideoDuration > 0
+                    ? youtubeVideoDuration
+                    : matchInfo?.referenceDuration;
+            const part = matchInfo
+                ? selectVideoPage(details, referenceDuration, {
+                      automatic: matchInfo.source === YOUTUBE_MULTIFACTOR_AUTO,
+                      page: matchInfo.page,
+                      simplify: simplifyMatchText
+                  })
+                : details;
+            if (!part) throw new Error('无法确认对应分 P 或时长，请手动选择或粘贴带 ?p= 的链接');
+            const { cid, duration } = part;
 
             // 3. 计算分段数（每段6分钟）
             const segmentCount = Math.ceil(duration / 360);
@@ -849,11 +893,10 @@ export default defineBackground(() => {
             formattedDanmakus.sort((a, b) => a.time - b.time);
 
             // 移除广告片段弹幕
-            const processedDanmakus = await removeAdSegments(
-                formattedDanmakus,
-                bvid,
-                youtubeVideoDuration
-            );
+            const processedDanmakus =
+                part.page > 1
+                    ? formattedDanmakus
+                    : await removeAdSegments(formattedDanmakus, bvid, youtubeVideoDuration);
 
             // 统计weight分布（用于调试）
             // const weightStats = {};
@@ -868,7 +911,8 @@ export default defineBackground(() => {
                 title: title,
                 pic: pic,
                 author: author,
-                duration: duration
+                duration: duration,
+                page: part.page
             };
         } catch (error) {
             throw error;
@@ -1224,13 +1268,17 @@ export default defineBackground(() => {
         return {
             bvid: video.bvid,
             title,
-            author: video.author,
+            author: decodeHtmlEntities(String(video.author || '').replace(/<[^>]*>/g, '')),
             mid: video.mid,
             pic: pic.startsWith('//') ? `https:${pic}` : pic,
             play: video.play,
-            danmaku: Number(video.danmaku ?? video.dm ?? video.video_review ?? 0),
-            duration: video.duration,
-            pubdate: video.pubdate,
+            danmaku: Math.max(
+                Number(video.danmaku) || 0,
+                Number(video.dm) || 0,
+                Number(video.video_review) || 0
+            ),
+            duration: video.duration ?? video.length,
+            pubdate: video.pubdate || video.created,
             highlightRatio
         };
     }
@@ -1368,65 +1416,120 @@ export default defineBackground(() => {
         }
     }
 
+    const simplifyMatchText = (text) => openccConverter?.(text) ?? text;
+    const cleanSearchText = (text) =>
+        decodeHtmlEntities(String(text || '').replace(/<[^>]*>/g, ''));
+
+    async function matchSearchData(path, params) {
+        const keys = await getWbiKeys();
+        const query = encWbi(params, keys.img_key, keys.sub_key);
+        const response = await fetch('https://api.bilibili.com' + path + '?' + query, {
+            credentials: 'include',
+            signal: AbortSignal.timeout?.(6500)
+        });
+        if (!response.ok) throw new Error('B 站搜索暂不可用 (' + response.status + ')');
+        const payload = await response.json();
+        if (payload.code !== 0) throw new Error(payload.message || 'B 站搜索暂不可用');
+        return payload.data;
+    }
+
+    const matchRow = (video) => videoSearchRow(video, cleanSearchText(video.title));
+
+    async function searchMatchTitle(keyword) {
+        const data = await matchSearchData('/x/web-interface/wbi/search/all/v2', { keyword });
+        return (data?.result?.find((group) => group.result_type === 'video')?.data || []).map(
+            matchRow
+        );
+    }
+
     async function searchVideosByCreator(keyword, published) {
-        try {
-            const keys = await getWbiKeys();
-            const params = { keyword, search_type: 'video', page: 1 };
-            if (published) {
-                const timestamp = published / 1000;
-                params.pubtime_begin_s = Math.floor(timestamp - 7 * 86400);
-                params.pubtime_end_s = Math.ceil(timestamp + 7 * 86400);
-            }
-            const query = encWbi(params, keys.img_key, keys.sub_key);
-            const response = await fetch(
-                `https://api.bilibili.com/x/web-interface/wbi/search/type?${query}`,
-                {
-                    credentials: 'include',
-                    signal: AbortSignal.timeout?.(6500)
-                }
-            );
-            if (!response.ok) return [];
-            const payload = await response.json();
-            if (payload.code !== 0 || !Array.isArray(payload.data?.result)) return [];
-            return payload.data.result
-                .slice(0, 20)
-                .map((video) =>
-                    videoSearchRow(
-                        video,
-                        decodeHtmlEntities(String(video.title || '').replace(/<[^>]*>/g, ''))
-                    )
-                );
-        } catch {
-            return [];
+        const params = { keyword, search_type: 'video', page: 1 };
+        if (published) {
+            const timestamp = published / 1000;
+            params.pubtime_begin_s = Math.floor(timestamp - CREATOR_WINDOW_DAYS * 86400);
+            params.pubtime_end_s = Math.ceil(timestamp + CREATOR_WINDOW_DAYS * 86400);
         }
+        const data = await matchSearchData('/x/web-interface/wbi/search/type', params);
+        return (data?.result || []).map(matchRow);
+    }
+
+    async function searchCreatorArchive(name, date) {
+        return creatorArchive(name, date, {
+            simplify: simplifyMatchText,
+            async findUsers(keyword) {
+                const data = await matchSearchData('/x/web-interface/wbi/search/type', {
+                    search_type: 'bili_user',
+                    keyword,
+                    page: 1
+                });
+                return (data?.result || []).map((user) => ({
+                    mid: user.mid,
+                    uname: cleanSearchText(user.uname)
+                }));
+            },
+            async fetchPage(mid, page) {
+                const data = await matchSearchData('/x/space/wbi/arc/search', {
+                    mid,
+                    pn: page,
+                    ps: 30,
+                    order: 'pubdate'
+                });
+                return {
+                    count: Number(data?.page?.count),
+                    rows: (data?.list?.vlist || []).map(matchRow)
+                };
+            }
+        });
     }
 
     async function findYouTubeDanmakuMatch(request) {
         if (!validYouTubeId(request.videoId))
             return { success: false, error: '无效的 YouTube 视频 ID' };
-        const result = await matchYouTubeVideo(
-            {
-                videoId: request.videoId,
-                title: String(request.title || '').slice(0, 250),
-                author: String(request.author || '').slice(0, 120),
-                published: request.published,
-                duration: request.duration,
-                threshold: request.threshold,
-                multiMatchMode: request.multiMatchMode
-            },
-            {
-                simplify: (text) => openccConverter?.(text) ?? text,
-                metadata: fetchWatchMetadata,
-                titleSearch: async (title) => {
-                    const search = await searchBilibiliVideoAllV2(title, {
-                        signal: AbortSignal.timeout?.(8000)
-                    });
-                    return search.results || [];
+        if (request.type === 'findYouTubeDanmakuMatch') {
+            const key = manualSourceKey(request.videoId);
+            const preferred = (await browser.storage.local.get(key))[key];
+            if (preferred)
+                return {
+                    success: true,
+                    selected: { ...preferred, remembered: true },
+                    choices: [],
+                    results: []
+                };
+        }
+        const context = {
+            videoId: request.videoId,
+            title: String(request.title || '').slice(0, 250),
+            author: String(request.author || '').slice(0, 120),
+            published: request.published,
+            duration: request.duration,
+            threshold: request.threshold,
+            multiMatchMode: request.multiMatchMode
+        };
+        const services = { simplify: simplifyMatchText, metadata: fetchWatchMetadata };
+        if (request.type === 'searchYouTubeCandidates') {
+            const results = await searchYouTubeCandidates(
+                {
+                    ...context,
+                    searchMode: request.searchMode,
+                    preferredCreator: String(request.preferredCreator || '').slice(0, 120)
                 },
-                creatorSearch: searchVideosByCreator,
-                compareCovers: compareWatchCovers
-            }
-        );
+                {
+                    ...services,
+                    titleSearch: searchMatchTitle,
+                    creatorSearch: searchVideosByCreator,
+                    creatorArchive: searchCreatorArchive
+                }
+            );
+            return { success: true, results };
+        }
+        // One unavailable search endpoint should not disable other sources of candidates.
+        const result = await matchYouTubeVideo(context, {
+            ...services,
+            titleSearch: (keyword) => searchMatchTitle(keyword).catch(() => []),
+            creatorSearch: (name, date) => searchVideosByCreator(name, date).catch(() => []),
+            compareCovers: compareWatchCovers,
+            videoDetails: getVideoDetails
+        });
         return { success: true, ...result };
     }
 
@@ -1667,7 +1770,7 @@ export default defineBackground(() => {
         try {
             const allData = await browser.storage.local.get();
             const keysToRemove = [];
-            const oneDay = 60 * 1000; // 1天过期时间
+            const cacheLifetime = 60 * 1000;
 
             console.log('开始检查过期弹幕数据...');
 
@@ -1678,13 +1781,29 @@ export default defineBackground(() => {
                 }
 
                 // 检查是否过期
-                if (Date.now() - value.lastUpdate > oneDay) {
+                if (Date.now() - value.lastUpdate > cacheLifetime) {
                     keysToRemove.push(key);
                 }
             }
 
             if (keysToRemove.length > 0) {
-                await browser.storage.local.remove(keysToRemove);
+                await Promise.all(
+                    keysToRemove.map((id) =>
+                        withVideoWrite(id, async () => {
+                            const key = manualSourceKey(id);
+                            const current = await browser.storage.local.get([id, key]);
+                            if (
+                                !current[id]?.lastUpdate ||
+                                Date.now() - current[id].lastUpdate <= cacheLifetime
+                            )
+                                return;
+                            const choice = savedUserChoice(id, current[id]);
+                            if (choice && !current[key])
+                                await browser.storage.local.set({ [key]: choice });
+                            await browser.storage.local.remove(id);
+                        })
+                    )
+                );
                 console.log(`已清理 ${keysToRemove.length} 个过期弹幕数据`);
             } else {
                 console.log('没有发现过期的弹幕数据');
@@ -1710,13 +1829,28 @@ export default defineBackground(() => {
     // 监听来自popup的消息
     browser.runtime.onMessage.addListener((request, sender, sendResponse) => {
         if (request.type === 'downloadDanmaku') {
-            downloadAllDanmaku(request.bvid, request.youtubeVideoDuration)
+            const matchInfo = request.matchInfo || {};
+            const usePage =
+                validYouTubeId(request.youtubeVideoId) &&
+                matchInfo.source &&
+                matchInfo.source !== 'legacy-auto';
+            const explicitChoice = savedUserChoice(request.youtubeVideoId, {
+                bvid: request.bvid,
+                matchSource: matchInfo.source,
+                matchRatio: matchInfo.highlightRatio
+            });
+            const choiceToken = explicitChoice ? Symbol() : null;
+            if (choiceToken) pendingChoices.set(request.youtubeVideoId, choiceToken);
+            downloadAllDanmaku(
+                request.bvid,
+                request.youtubeVideoDuration,
+                usePage ? matchInfo : null
+            )
                 .then(async (data) => {
-                    const matchInfo = request.matchInfo || {};
                     // 保存弹幕数据
                     const storageData = {
                         bvid: request.bvid,
-                        bilibili_url: `https://www.bilibili.com/video/${request.bvid}`,
+                        bilibili_url: `https://www.bilibili.com/video/${request.bvid}${data.page > 1 ? '?p=' + data.page : ''}`,
                         bilibili_title: data.title,
                         bilibili_pic: matchInfo.pic || data.pic || '',
                         bilibili_author: matchInfo.author || data.author || '',
@@ -1731,10 +1865,11 @@ export default defineBackground(() => {
                         lastUpdate: Date.now()
                     };
 
+                    if (data.page) storageData.page = data.page;
                     const count = await saveVideoDanmaku(
                         request.youtubeVideoId,
                         storageData,
-                        matchInfo.source === YOUTUBE_MULTIFACTOR_AUTO
+                        choiceToken
                     );
 
                     // 异步清理过期弹幕数据，不阻塞响应
@@ -1752,6 +1887,10 @@ export default defineBackground(() => {
                         success: false,
                         error: error.message
                     });
+                })
+                .finally(() => {
+                    if (choiceToken && pendingChoices.get(request.youtubeVideoId) === choiceToken)
+                        pendingChoices.delete(request.youtubeVideoId);
                 });
 
             return true; // 保持消息通道开启
@@ -1801,7 +1940,24 @@ export default defineBackground(() => {
                 });
 
             return true; // 保持消息通道开启
-        } else if (request.type === 'findYouTubeDanmakuMatch') {
+        } else if (request.type === 'resolveYouTubeBiliSource') {
+            resolveBiliSource(request.input, (aid) => getVideoDetails(aid, true)).then(
+                (match) => sendResponse({ success: true, ...match }),
+                (error) => sendResponse({ success: false, error: error.message })
+            );
+            return true;
+        } else if (request.type === 'resetYouTubeSource' && validYouTubeId(request.videoId)) {
+            const id = request.videoId;
+            pendingChoices.delete(id);
+            withVideoWrite(id, () => browser.storage.local.remove([manualSourceKey(id), id])).then(
+                () => sendResponse({ success: true }),
+                (error) => sendResponse({ success: false, error: error.message })
+            );
+            return true;
+        } else if (
+            request.type === 'findYouTubeDanmakuMatch' ||
+            request.type === 'searchYouTubeCandidates'
+        ) {
             findYouTubeDanmakuMatch(request).then(sendResponse, (error) => {
                 sendResponse({ success: false, error: error.message });
             });

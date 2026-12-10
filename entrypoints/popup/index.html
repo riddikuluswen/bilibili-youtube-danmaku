@@ -303,6 +303,7 @@
                 </div>
             </div>
 
+            <button type="button" id="youtube-reset-source" hidden>恢复自动匹配</button>
             <!-- B站UP主关联区域 -->
             <div class="association-section" id="association-section" style="display: none">
                 <div class="association-header">
@@ -334,9 +335,19 @@
                         <input
                             type="text"
                             id="youtube-search-input"
+                            aria-label="视频标题"
                             placeholder="输入视频标题搜索"
                         />
                         <button type="button" id="youtube-search-btn" title="搜索">搜索</button>
+                    </div>
+                    <div class="youtube-search-box">
+                        <input
+                            type="text"
+                            id="youtube-creator-input"
+                            aria-label="B 站 UP 主"
+                            placeholder="UP 主名称（可选）"
+                        />
+                        <button type="button" id="youtube-creator-btn">搜 UP 主</button>
                     </div>
                 </div>
                 <div id="search-status"></div>
@@ -352,7 +363,7 @@
                     <input
                         type="text"
                         id="bilibili-url"
-                        placeholder="https://www.bilibili.com/video/BVxxxxxx"
+                        placeholder="B 站视频链接或 BV 号，可指定 ?p="
                     />
                     <div class="button-group">
                         <button id="view-bilibili-btn" style="display: none">在B站查看</button>
@@ -382,10 +393,10 @@
                         id="youtube-match-threshold"
                         min="50"
                         max="100"
-                        value="90"
-                        step="5"
+                        value="86"
+                        step="1"
                     />
-                    <span id="youtube-match-threshold-value">90%</span>
+                    <span id="youtube-match-threshold-value">86%</span>
                     <p class="control-hint">仅用标题自动匹配时的最低相似度</p>
                 </div>
 
