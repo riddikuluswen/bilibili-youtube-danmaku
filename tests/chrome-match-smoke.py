@@ -3,7 +3,7 @@ import asyncio
 from pathlib import Path
 import tempfile
 
-from playwright.async_api import async_playwright
+from playwright.async_api import async_playwright, expect
 
 
 HERE = Path(__file__).resolve().parent
@@ -39,7 +39,6 @@ async def verify(context):
     popup_url = worker.url.rsplit("/", 1)[0] + "/popup.html"
     bootstrap = await context.new_page()
     await bootstrap.goto(popup_url)
-    await bootstrap.wait_for_function("Boolean(chrome.storage?.local)")
     await bootstrap.evaluate("chrome.storage.local.set({danmakuSettings:{enabled:false}})")
     await bootstrap.close()
     watch = await context.new_page()
@@ -58,11 +57,11 @@ async def verify(context):
     await popup.locator("#youtube-creator-input").fill("小林說")
     await popup.locator("#youtube-search-btn").click()
     items = popup.locator("#search-list .search-item")
-    await popup.wait_for_function("document.querySelectorAll('#search-list .search-item').length === 2")
-    assert await items.first.get_attribute("data-bvid") == ORIGINAL
+    await expect(items).to_have_count(2)
+    await expect(items.first).to_have_attribute("data-bvid", ORIGINAL)
     await popup.locator("#youtube-creator-btn").click()
-    await popup.wait_for_function("document.querySelectorAll('#search-list .search-item').length === 1")
-    assert await items.first.get_attribute("data-bvid") == ORIGINAL
+    await expect(items).to_have_count(1)
+    await expect(items.first).to_have_attribute("data-bvid", ORIGINAL)
 
     async def send(message):
         return await popup.evaluate("(message) => chrome.runtime.sendMessage(message)", message)
