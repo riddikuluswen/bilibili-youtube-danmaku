@@ -2,7 +2,7 @@ name: Build Chrome extension
 
 on:
     push:
-        branches: ['codex/chrome-iphone-match-parity']
+        branches: ['codex/chrome-iphone-match-parity', 'codex/sponsor-danmaku-sync']
     workflow_dispatch:
 
 permissions:

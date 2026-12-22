@@ -10,7 +10,15 @@
 
 本地构建运行 `npm ci` 和 `npm run build:chrome`。在 Chrome 扩展管理页启用开发者模式，再将 `.output/chrome-mv3` 加载为未打包的扩展。扩展名称显示为「B2Y · 多维匹配」。同一个 Chrome 配置中只启用一份 B2Y，可以避免重复绘制弹幕。
 
-匹配逻辑可用 `node --test tests/youtube-multifactor.test.mjs` 验证。
+### B 站插播广告与弹幕同步
+
+自动匹配和手动选源后，若 B 站当前分 P 比 YouTube 长超过 2 秒，扩展会查找赞助广告区间。参考 [BiliSponsorSkip](https://github.com/makabaka11/BiliSponsorSkip) 的查询方式，仅向 `bsb.prts.cc`（故障备用 `bsb.mugendaimewtype.com`）发送 BV 号 SHA-256 的前四位十六进制字符，不带账号 Cookie、完整 BV 号、CID 或 YouTube 链接。扩展在本地核对 BV 号、分 P 的 CID、片长和标注类型。单 P 视频还可使用简介中明确的广告章节，例如 `01:00 口播广告` 后接 `01:30 正片继续`。
+
+每段广告向后多跳 2 秒，上例会略过 B 站 1:00 到 1:32 之前的弹幕，1:32 的弹幕接在 YouTube 1:00。重叠区间只算一次，多个区间累计生效。YouTube 播放进度保持不变。弹窗的匹配卡片会显示跳过的段数和总时长，鼠标停在提示上可查看 B 站区间。
+
+没有可靠区间、两端时长接近，或调整后片长差没有缩小时，保留原时间轴。社区标注可能缺失或不准确。只有赞助声明或时长差无法推断广告位置。旧缓存首次使用时按需刷新，保留手动选源。
+
+匹配与广告区间测试可运行 `node --test tests/*.test.mjs`，构建后运行 `python tests/chrome-match-smoke.py` 可用 Playwright 验证打包后的扩展。
 
 ## 上游项目
 

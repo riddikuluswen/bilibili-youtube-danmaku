@@ -19,6 +19,7 @@ import {
     validYouTubeId,
     YOUTUBE_MULTIFACTOR_AUTO
 } from '../../utils/youtube-multifactor.js';
+import { findSponsorCuts, syncDanmaku } from '../../utils/sponsor-timeline.js';
 // 引入protobuf解析器和OpenCC库
 import '../../lib/protobuf-parser.js';
 import '../../lib/opencc.min.js';
@@ -720,203 +721,147 @@ export default defineBackground(() => {
         return parser.parseDanmakuResponse(buffer);
     }
 
-    // 移除广告片段弹幕
-    async function removeAdSegments(danmakus, bvid, youtubeVideoDuration) {
-        // console.log('移除广告片段弹幕', bvid, youtubeVideoDuration);
-        try {
-            const response = await fetch(`https://bsbsb.top/api/skipSegments?videoID=${bvid}`, {
-                headers: {
-                    origin: 'chrome-extension://dmkbhbnbpfijhgpnfahfioedledohfja',
-                    'x-ext-version': '2.0.0'
+    async function downloadAllDanmaku(
+        bvid,
+        youtubeVideoDuration,
+        matchInfo,
+        { youtube = false, refresh = false } = {}
+    ) {
+        const details = await getVideoDetails(bvid);
+        const { aid, title, pic } = details;
+        const author = details.owner?.name || '';
+        const referenceDuration =
+            Number.isFinite(youtubeVideoDuration) && youtubeVideoDuration > 0
+                ? youtubeVideoDuration
+                : Number(matchInfo?.referenceDuration);
+        const part = youtube
+            ? selectVideoPage(details, referenceDuration, {
+                  automatic: matchInfo?.source === YOUTUBE_MULTIFACTOR_AUTO,
+                  page: matchInfo ? matchInfo.page : 1,
+                  simplify: simplifyMatchText
+              })
+            : details;
+        if (!part) throw new Error('无法确认对应分 P 或时长，请手动选择或粘贴带 ?p= 的链接');
+        const { cid, duration } = part;
+        const lookup =
+            youtube && referenceDuration > 0 && Number.isFinite(referenceDuration)
+                ? findSponsorCuts({
+                      bvid,
+                      cid,
+                      duration,
+                      youtubeDuration: referenceDuration,
+                      description:
+                          details.pages?.length > 1 || details.videos > 1
+                              ? ''
+                              : simplifyMatchText(String(details.desc || ''))
+                  }).catch(() => null)
+                : Promise.resolve(null);
+
+        // An older cache may already have been shifted by the retired service.
+        // Only replace it with fresh source comments when an actual cut is found.
+        if (refresh && !(await lookup)?.length) return { sponsorCuts: await lookup };
+        const wbiKeys = await getWbiKeys();
+        // 每段6分钟
+        const segmentCount = Math.ceil(duration / 360);
+
+        // 获取所有分段的弹幕
+        const allDanmakus = [];
+        for (let i = 1; i <= segmentCount; i++) {
+            try {
+                const danmakus = await getSegmentDanmaku(cid, aid, i, wbiKeys);
+                console.log(`第${i}段弹幕获取成功: ${danmakus.length}条`);
+                allDanmakus.push(...danmakus);
+
+                // 延迟避免请求过快
+                if (i < segmentCount) {
+                    await new Promise((resolve) => setTimeout(resolve, 300));
                 }
-            });
-
-            // 如果返回404，表示没有需要跳过的片段
-            if (response.status === 404) {
-                return danmakus;
+            } catch (error) {
+                if (refresh) throw error;
+                console.error(`获取第${i}段弹幕失败:`, error);
             }
-
-            if (!response.ok) {
-                console.warn('获取广告片段信息失败:', response.status);
-                return danmakus;
-            }
-
-            const skipSegments = await response.json();
-
-            // 筛选出赞助（sponsor）类型的片段
-            const sponsorSegments = skipSegments
-                .filter((segment) => segment.category === 'sponsor')
-                .map((segment) => segment.segment)
-                .sort((a, b) => a[0] - b[0]); // 按开始时间排序
-
-            if (sponsorSegments.length === 0) {
-                return danmakus;
-            }
-
-            // 获取bilibili视频原始长度（取第一个片段的videoDuration）
-            const bilibiliVideoDuration = skipSegments[0]?.videoDuration;
-
-            if (bilibiliVideoDuration && youtubeVideoDuration) {
-                const durationDiff = Math.abs(bilibiliVideoDuration - youtubeVideoDuration);
-
-                if (durationDiff <= 5) {
-                    // 长度相近，YouTube可能未去sponsor，跳过处理
-                    console.log(
-                        `YouTube视频长度(${youtubeVideoDuration}s)与bilibili原始长度(${bilibiliVideoDuration}s)相近，跳过sponsor处理`
-                    );
-                    return danmakus;
-                }
-
-                console.log(
-                    `YouTube视频长度(${youtubeVideoDuration}s)与bilibili原始长度(${bilibiliVideoDuration}s)差异较大，正常处理sponsor片段`
-                );
-            }
-
-            console.log(`发现 ${sponsorSegments.length} 个广告片段，开始处理弹幕`);
-
-            let processedDanmakus = [...danmakus];
-            let totalRemovedTime = 0;
-
-            // 处理每个广告片段
-            for (const [startTime, endTime] of sponsorSegments) {
-                const segmentDuration = endTime - startTime;
-                const adjustedStartTime = startTime - totalRemovedTime;
-                const adjustedEndTime = endTime - totalRemovedTime;
-
-                // 移除广告片段时间范围内的弹幕
-                const filteredDanmakus = processedDanmakus.filter(
-                    (danmaku) => danmaku.time < adjustedStartTime || danmaku.time >= adjustedEndTime
-                );
-
-                // 将广告片段之后的弹幕时间轴向前偏移
-                const adjustedDanmakus = filteredDanmakus.map((danmaku) => {
-                    if (danmaku.time >= adjustedEndTime) {
-                        return {
-                            ...danmaku,
-                            time: danmaku.time - segmentDuration
-                        };
-                    }
-                    return danmaku;
-                });
-
-                processedDanmakus = adjustedDanmakus;
-                totalRemovedTime += segmentDuration;
-            }
-
-            console.log(
-                `广告片段处理完成，移除了 ${danmakus.length - processedDanmakus.length} 条弹幕，总计移除时长: ${totalRemovedTime.toFixed(2)}秒`
-            );
-
-            return processedDanmakus;
-        } catch (error) {
-            console.error('处理广告片段时出错:', error);
-            return danmakus; // 出错时返回原始弹幕
         }
+
+        // 格式化弹幕数据，增加安全检查
+        console.log(`开始处理 ${allDanmakus.length} 条原始弹幕数据`);
+
+        const validDanmakus = allDanmakus.filter((d) => {
+            // 过滤掉无效的弹幕数据
+            const isValid =
+                d &&
+                typeof d.progress === 'number' &&
+                d.content &&
+                typeof d.content === 'string' &&
+                d.content.trim().length > 0;
+
+            if (!isValid) {
+                console.warn('过滤掉无效弹幕:', d);
+            }
+            return isValid;
+        });
+
+        console.log(`过滤后有效弹幕: ${validDanmakus.length} 条`);
+
+        const formattedDanmakus = validDanmakus.map((d) => ({
+            time: d.progress / 1000, // 转换为秒
+            text: d.content,
+            color:
+                d.color && typeof d.color === 'number'
+                    ? `#${d.color.toString(16).padStart(6, '0')}`
+                    : '#ffffff', // 默认白色
+            mode: d.mode === 1 ? 'rtl' : d.mode === 4 ? 'bottom' : 'top',
+            weight: d.weight !== undefined && d.weight !== null ? d.weight : 5 // 添加权重字段，默认5
+        }));
+
+        // 按时间排序
+        formattedDanmakus.sort((a, b) => a.time - b.time);
+
+        const sponsorCuts = await lookup;
+        return {
+            danmakus: syncDanmaku(formattedDanmakus, sponsorCuts),
+            sponsorCuts,
+            title,
+            pic,
+            author,
+            duration,
+            page: part.page
+        };
     }
 
-    // 下载所有弹幕
-    async function downloadAllDanmaku(bvid, youtubeVideoDuration, matchInfo) {
-        try {
-            // 1. 获取WBI Keys
-            const wbiKeys = await getWbiKeys();
-
-            // 2. 获取视频信息
-            const details = await getVideoDetails(bvid);
-            const { aid, title, pic } = details;
-            const author = details.owner?.name || '';
-            const referenceDuration =
-                Number.isFinite(youtubeVideoDuration) && youtubeVideoDuration > 0
-                    ? youtubeVideoDuration
-                    : matchInfo?.referenceDuration;
-            const part = matchInfo
-                ? selectVideoPage(details, referenceDuration, {
-                      automatic: matchInfo.source === YOUTUBE_MULTIFACTOR_AUTO,
-                      page: matchInfo.page,
-                      simplify: simplifyMatchText
-                  })
-                : details;
-            if (!part) throw new Error('无法确认对应分 P 或时长，请手动选择或粘贴带 ?p= 的链接');
-            const { cid, duration } = part;
-
-            // 3. 计算分段数（每段6分钟）
-            const segmentCount = Math.ceil(duration / 360);
-
-            // 4. 获取所有分段的弹幕
-            const allDanmakus = [];
-            for (let i = 1; i <= segmentCount; i++) {
-                try {
-                    const danmakus = await getSegmentDanmaku(cid, aid, i, wbiKeys);
-                    console.log(`第${i}段弹幕获取成功: ${danmakus.length}条`);
-                    allDanmakus.push(...danmakus);
-
-                    // 延迟避免请求过快
-                    if (i < segmentCount) {
-                        await new Promise((resolve) => setTimeout(resolve, 300));
-                    }
-                } catch (error) {
-                    console.error(`获取第${i}段弹幕失败:`, error);
-                }
-            }
-
-            // 5. 格式化弹幕数据，增加安全检查
-            console.log(`开始处理 ${allDanmakus.length} 条原始弹幕数据`);
-
-            const validDanmakus = allDanmakus.filter((d) => {
-                // 过滤掉无效的弹幕数据
-                const isValid =
-                    d &&
-                    typeof d.progress === 'number' &&
-                    d.content &&
-                    typeof d.content === 'string' &&
-                    d.content.trim().length > 0;
-
-                if (!isValid) {
-                    console.warn('过滤掉无效弹幕:', d);
-                }
-                return isValid;
-            });
-
-            console.log(`过滤后有效弹幕: ${validDanmakus.length} 条`);
-
-            const formattedDanmakus = validDanmakus.map((d) => ({
-                time: d.progress / 1000, // 转换为秒
-                text: d.content,
-                color:
-                    d.color && typeof d.color === 'number'
-                        ? `#${d.color.toString(16).padStart(6, '0')}`
-                        : '#ffffff', // 默认白色
-                mode: d.mode === 1 ? 'rtl' : d.mode === 4 ? 'bottom' : 'top',
-                weight: d.weight !== undefined && d.weight !== null ? d.weight : 5 // 添加权重字段，默认5
-            }));
-
-            // 按时间排序
-            formattedDanmakus.sort((a, b) => a.time - b.time);
-
-            // 移除广告片段弹幕
-            const processedDanmakus =
-                part.page > 1
-                    ? formattedDanmakus
-                    : await removeAdSegments(formattedDanmakus, bvid, youtubeVideoDuration);
-
-            // 统计weight分布（用于调试）
-            // const weightStats = {};
-            // formattedDanmakus.forEach((d) => {
-            //     const weight = d.weight;
-            //     weightStats[weight] = (weightStats[weight] || 0) + 1;
-            // });
-            // console.log('弹幕权重分布:', weightStats);
-
-            return {
-                danmakus: processedDanmakus,
-                title: title,
-                pic: pic,
-                author: author,
-                duration: duration,
-                page: part.page
-            };
-        } catch (error) {
-            throw error;
-        }
+    // Upgrade only the video being viewed. A slow lookup must not overwrite
+    // a new manual choice or re-create an entry after a reset.
+    async function syncCachedYouTubeVideo(videoId, duration) {
+        if (!validYouTubeId(videoId) || !Number.isFinite(duration) || duration <= 0) return false;
+        const cached = (await browser.storage.local.get(videoId))[videoId];
+        if (
+            !cached?.bvid ||
+            cached.sponsorCuts ||
+            !cached.danmakus ||
+            Date.now() - (cached.sponsorCheckedAt || 0) < 300000
+        )
+            return false;
+        const page = Number(cached.page || cached.bilibili_url?.match(/[?&]p=(\d+)/)?.[1] || 1);
+        const update = await downloadAllDanmaku(
+            cached.bvid,
+            duration,
+            { page },
+            { youtube: true, refresh: true }
+        );
+        return withVideoWrite(videoId, async () => {
+            const current = (await browser.storage.local.get(videoId))[videoId];
+            if (
+                current?.bvid !== cached.bvid ||
+                current.page !== cached.page ||
+                current.lastUpdate !== cached.lastUpdate ||
+                current.sponsorCuts
+            )
+                return false;
+            if (update.danmakus) current.danmakus = update.danmakus;
+            current.sponsorCuts = update.sponsorCuts;
+            current.sponsorCheckedAt = Date.now();
+            await browser.storage.local.set({ [videoId]: current });
+            return Boolean(update.danmakus);
+        });
     }
 
     // B站空间搜索功能
@@ -1828,6 +1773,12 @@ export default defineBackground(() => {
 
     // 监听来自popup的消息
     browser.runtime.onMessage.addListener((request, sender, sendResponse) => {
+        if (request.type === 'syncCachedYouTubeVideo') {
+            syncCachedYouTubeVideo(request.videoId, request.duration)
+                .then((changed) => sendResponse({ changed }))
+                .catch(() => sendResponse({ changed: false }));
+            return true;
+        }
         if (request.type === 'downloadDanmaku') {
             const matchInfo = request.matchInfo || {};
             const usePage =
@@ -1844,7 +1795,8 @@ export default defineBackground(() => {
             downloadAllDanmaku(
                 request.bvid,
                 request.youtubeVideoDuration,
-                usePage ? matchInfo : null
+                usePage ? matchInfo : null,
+                { youtube: validYouTubeId(request.youtubeVideoId) }
             )
                 .then(async (data) => {
                     // 保存弹幕数据
@@ -1860,6 +1812,9 @@ export default defineBackground(() => {
                                 : null,
                         matchSource: matchInfo.source || 'manual',
                         danmakus: data.danmakus,
+                        sponsorCuts: data.sponsorCuts,
+                        sponsorCheckedAt:
+                            data.sponsorCuts || request.youtubeVideoDuration > 0 ? Date.now() : 0,
                         duration: data.duration,
                         timeOffset: 0,
                         lastUpdate: Date.now()

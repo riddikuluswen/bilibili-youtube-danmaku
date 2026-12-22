@@ -706,6 +706,27 @@ export default defineContentScript({
             }
         }
 
+        async function refreshCachedTimeline(videoId, engine) {
+            const video = document.querySelector('video');
+            if (
+                !video ||
+                !Number.isFinite(video.duration) ||
+                video.duration <= 0 ||
+                document.querySelector('#movie_player.ad-showing')
+            )
+                return;
+            const result = await browser.runtime.sendMessage({
+                type: 'syncCachedYouTubeVideo',
+                videoId,
+                duration: video.duration
+            });
+            if (!result?.changed) return;
+            const latest = (await browser.storage.local.get(videoId))[videoId];
+            if (getVideoId() === videoId && danmakuEngine === engine && latest?.danmakus) {
+                engine.loadDanmakus(latest.danmakus);
+            }
+        }
+
         // 加载视频弹幕
         async function loadDanmakuForVideo(videoId) {
             try {
@@ -714,8 +735,11 @@ export default defineContentScript({
                     const data = result[videoId];
                     console.log(`加载弹幕数据: ${data.danmakus.length} 条`);
 
-                    if (danmakuEngine) {
+                    if (danmakuEngine && getVideoId() === videoId) {
                         danmakuEngine.loadDanmakus(data.danmakus);
+                        if (data.bvid && !data.sponsorCuts) {
+                            refreshCachedTimeline(videoId, danmakuEngine).catch(() => {});
+                        }
                     }
                     return true;
                 } else {

@@ -261,6 +261,7 @@ function renderYouTubeMatchedVideo(data) {
     const title = document.getElementById('youtube-match-title');
     const author = document.getElementById('youtube-match-author');
     const ratio = document.getElementById('youtube-match-ratio');
+    const sync = document.getElementById('youtube-sponsor-sync');
     const viewBtn = document.getElementById('youtube-view-bilibili-btn');
 
     const bvid = data.bvid || extractBvidFromBilibiliUrl(data.bilibili_url);
@@ -280,6 +281,15 @@ function renderYouTubeMatchedVideo(data) {
     if (title) title.textContent = data.bilibili_title || bvid || '已匹配视频';
     if (author)
         author.textContent = data.bilibili_author ? `UP：${data.bilibili_author}` : 'UP：未知';
+    const cuts = data.sponsorCuts || [];
+    const seconds = cuts.reduce((sum, cut) => sum + cut.endMs - cut.startMs, 0) / 1000;
+    sync.style.display = cuts.length ? '' : 'none';
+    sync.textContent = cuts.length
+        ? `弹幕已跳过 ${cuts.length} 段广告，共 ${Number(seconds.toFixed(2))} 秒`
+        : '';
+    sync.title = cuts
+        .map(({ startMs, endMs }) => `B 站 ${startMs / 1000}–${endMs / 1000} 秒`)
+        .join('\n');
     if (ratio) {
         ratio.textContent =
             typeof data.matchRatio === 'number'

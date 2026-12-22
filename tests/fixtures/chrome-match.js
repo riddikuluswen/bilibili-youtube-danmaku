@@ -24,6 +24,14 @@ async () => {
         microformat: { playerMicroformatRenderer: { publishDate: '2026-02-03' } }
     };
     globalThis.segmentCids = [];
+    globalThis.sponsorQueries = [];
+    // Real wire format: repeated DanmakuElem with progress, mode and content.
+    const varint = (n) => (n < 128 ? [n] : [(n & 127) | 128, ...varint(n >>> 7)]);
+    const comment = (time) => {
+        const text = new TextEncoder().encode(String(time));
+        const payload = [16, ...varint(time), 24, 1, 58, text.length, ...text];
+        return [10, ...varint(payload.length), ...payload];
+    };
     globalThis.fetch = async (input) => {
         const url = new URL(typeof input === 'string' ? input : input.url || input.href);
         const path = url.pathname;
@@ -78,9 +86,27 @@ async () => {
                       ]
                     : [{ cid: 33, duration: 100 }]
             };
+        } else if (path === '/api/skipSegments/b4d9') {
+            sponsorQueries.push(url.href);
+            const item = { actionType: 'skip', category: 'sponsor', cid: '22', segment: [30, 43] };
+            return Response.json([
+                { videoID: 'BV1XNfTYfEnZ', segments: [{ ...item, segment: [0, 5] }] },
+                {
+                    videoID: original.bvid,
+                    segments: [
+                        { ...item, cid: '11', segment: [0, 5] },
+                        { ...item, category: 'outro', segment: [106, 113] },
+                        item
+                    ]
+                }
+            ]);
         } else if (path.endsWith('/seg.so')) {
             segmentCids.push(url.searchParams.get('oid'));
-            return new Response(new Uint8Array(0));
+            return new Response(
+                new Uint8Array(
+                    [1000, 29999, 30000, 43000, 44999, 45000, 52000, 111000].flatMap(comment)
+                )
+            );
         } else {
             return new Response('', { status: 404 });
         }

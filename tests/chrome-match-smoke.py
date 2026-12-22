@@ -72,16 +72,38 @@ async def verify(context):
     assert (selected["bvid"], selected["page"]) == (ORIGINAL, 2), selected
     download = dict(type="downloadDanmaku", youtubeVideoId=VIDEO, youtubeVideoDuration=100)
     response = await send(dict(download, bvid=ORIGINAL, matchInfo=dict(source="youtube-multifactor-auto", page=2)))
-    assert response["success"], response
+    assert response["success"] and response["count"] == 5, response
     assert await worker.evaluate("segmentCids") == ["22"]
+    assert await worker.evaluate("sponsorQueries") == ["https://bsb.prts.cc/api/skipSegments/b4d9"]
+
+    async def saved():
+        return await popup.evaluate("async id => (await chrome.storage.local.get(id))[id]", VIDEO)
+
+    data = await saved()
+    assert data["sponsorCuts"] == [dict(startMs=30000, endMs=45000)]
+    assert [item["time"] for item in data["danmakus"]] == [1, 29.999, 30, 37, 96]
+    assert data["danmakus"][2]["text"] == "45000"
+    await popup.reload()
+    await expect(popup.locator("#youtube-sponsor-sync")).to_have_text("弹幕已跳过 1 段广告，共 15 秒")
+    # A pre-upgrade record might already contain shifted comments. Re-download
+    # the source once and verify a second open never subtracts the shift again.
+    del data["sponsorCuts"], data["sponsorCheckedAt"]
+    await popup.evaluate("(entry) => chrome.storage.local.set(entry)", {VIDEO: data})
+    upgrade = dict(type="syncCachedYouTubeVideo", videoId=VIDEO, duration=100)
+    assert (await send(upgrade))["changed"]
+    assert not (await send(upgrade))["changed"]
+    assert (await saved())["danmakus"] == data["danmakus"]
+    assert await worker.evaluate("segmentCids") == ["22", "22"]
     manual = await send(dict(download, bvid=REPOST, matchInfo=dict(source="youtube-title-manual")))
-    assert manual["success"], manual
+    assert manual["success"] and manual["count"] == 8, manual
+    assert (await saved())["sponsorCuts"] == []
+    assert await worker.evaluate("sponsorQueries.length") == 2
     await popup.evaluate("(id) => chrome.storage.local.remove(id)", VIDEO)
     remembered = (await send(reference))["selected"]
     assert remembered["remembered"] and remembered["bvid"] == REPOST
     assert (await send(dict(type="resetYouTubeSource", videoId=VIDEO)))["success"]
     assert (await send(reference))["selected"]["bvid"] == ORIGINAL
-    print("PASS Chromium MV3 popup search, creator archive, sponsored P2 CID, remembered source and reset")
+    print("PASS Chromium MV3 popup search, creator archive, P2 CID, sponsor padding, cache upgrade, remembered source and reset")
 
 
 async def main():
