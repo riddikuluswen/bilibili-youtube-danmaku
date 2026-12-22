@@ -24,6 +24,7 @@ export default defineContentScript({
         let videoChangeCheckTimeout = null;
         let videoChangePollInterval = null;
         let handlingVideoSwitch = false;
+        let pendingTimeline = null;
         let currentVideoTitleSnapshot = '';
         const channelNameSelectors = [
             'yt-formatted-string.ytd-channel-name a',
@@ -46,6 +47,18 @@ export default defineContentScript({
         function getVideoId() {
             const match = window.location.href.match(/[?&]v=([^&]+)/);
             return match ? match[1] : null;
+        }
+
+        // During a YouTube pre-roll the same <video> can report the ad's
+        // duration. Leave the reference empty so the worker uses watch metadata.
+        function getYouTubeDuration() {
+            const player = document.getElementById('movie_player');
+            if (player?.matches('.ad-showing, .ad-interrupting')) return null;
+            const video =
+                player?.querySelector('video.html5-main-video') ||
+                player?.querySelector('video') ||
+                document.querySelector('video');
+            return Number.isFinite(video?.duration) && video.duration > 0 ? video.duration : null;
         }
 
         function getPublishedDate(videoId) {
@@ -561,6 +574,8 @@ export default defineContentScript({
         }
 
         function resetDanmakuEngineState() {
+            pendingTimeline?.abort();
+            pendingTimeline = null;
             if (danmakuEngine) {
                 danmakuEngine.destroy();
                 danmakuEngine = null;
@@ -706,19 +721,34 @@ export default defineContentScript({
             }
         }
 
-        async function refreshCachedTimeline(videoId, engine) {
-            const video = document.querySelector('video');
-            if (
-                !video ||
-                !Number.isFinite(video.duration) ||
-                video.duration <= 0 ||
-                document.querySelector('#movie_player.ad-showing')
-            )
-                return;
+        function checkCachedTimeline(videoId, engine) {
+            const check = () => {
+                if (getVideoId() !== videoId || engine !== danmakuEngine) {
+                    pendingTimeline?.abort();
+                    return;
+                }
+                const duration = getYouTubeDuration();
+                if (!duration) return;
+                pendingTimeline?.abort();
+                refreshCachedTimeline(videoId, engine, duration).catch(() => {});
+            };
+            // A cached video may open before metadata is available. Retry
+            // locally on player events, without polling the network.
+            pendingTimeline = new AbortController();
+            for (const event of ['durationchange', 'playing', 'timeupdate']) {
+                document.addEventListener(event, check, {
+                    capture: true,
+                    signal: pendingTimeline.signal
+                });
+            }
+            check();
+        }
+
+        async function refreshCachedTimeline(videoId, engine, duration) {
             const result = await browser.runtime.sendMessage({
                 type: 'syncCachedYouTubeVideo',
                 videoId,
-                duration: video.duration
+                duration
             });
             if (!result?.changed) return;
             const latest = (await browser.storage.local.get(videoId))[videoId];
@@ -737,8 +767,9 @@ export default defineContentScript({
 
                     if (danmakuEngine && getVideoId() === videoId) {
                         danmakuEngine.loadDanmakus(data.danmakus);
+                        pendingTimeline?.abort();
                         if (data.bvid && !data.sponsorCuts) {
-                            refreshCachedTimeline(videoId, danmakuEngine).catch(() => {});
+                            checkCachedTimeline(videoId, danmakuEngine);
                         }
                     }
                     return true;
@@ -822,8 +853,7 @@ export default defineContentScript({
                     return false;
                 }
 
-                const video = document.querySelector('video');
-                const youtubeVideoDuration = video ? video.duration : null;
+                const youtubeVideoDuration = getYouTubeDuration();
 
                 console.log('新版标题搜索自动检测:', {
                     videoId,
@@ -986,8 +1016,7 @@ export default defineContentScript({
                 }
 
                 // 获取YouTube视频长度
-                const video = document.querySelector('video');
-                const youtubeVideoDuration = video ? video.duration : null;
+                const youtubeVideoDuration = getYouTubeDuration();
                 console.log('YouTube视频长度:', youtubeVideoDuration);
 
                 console.log('检测到已关联频道，自动更新弹幕...', {
@@ -1195,7 +1224,7 @@ export default defineContentScript({
                 videoId,
                 author: getChannelInfoSnapshot().channelName,
                 published: getPublishedDate(videoId),
-                duration: document.querySelector('video')?.duration,
+                duration: getYouTubeDuration(),
                 timestamp: Date.now(),
                 url: window.location.href,
                 matchMode: 'title-search'
@@ -1413,8 +1442,7 @@ export default defineContentScript({
                         });
                 }
             } else if (request.type === 'getVideoDuration') {
-                const video = document.querySelector('video');
-                sendResponse({ duration: video ? video.duration : null });
+                sendResponse({ duration: getYouTubeDuration() });
                 return true;
             } else if (request.type === 'rematchYouTubeVideo' && request.videoId === getVideoId()) {
                 danmakuEngine?.loadDanmakus([]);

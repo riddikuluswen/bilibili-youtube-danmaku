@@ -725,15 +725,22 @@ export default defineBackground(() => {
         bvid,
         youtubeVideoDuration,
         matchInfo,
-        { youtube = false, refresh = false } = {}
+        { youtubeVideoId, refresh = false } = {}
     ) {
-        const details = await getVideoDetails(bvid);
+        const youtube = validYouTubeId(youtubeVideoId);
+        const known = [youtubeVideoDuration, Number(matchInfo?.referenceDuration)].find(
+            (seconds) => Number.isFinite(seconds) && seconds > 0
+        );
+        // A remembered or directly pasted source can be selected before the
+        // main video loads. Never compare its length with a YouTube pre-roll.
+        const [details, metadata] = await Promise.all([
+            getVideoDetails(bvid),
+            youtube && !known ? fetchWatchMetadata(youtubeVideoId) : null
+        ]);
         const { aid, title, pic } = details;
         const author = details.owner?.name || '';
-        const referenceDuration =
-            Number.isFinite(youtubeVideoDuration) && youtubeVideoDuration > 0
-                ? youtubeVideoDuration
-                : Number(matchInfo?.referenceDuration);
+        const referenceDuration = known || Number(metadata?.duration);
+        const canCompare = youtube && referenceDuration > 0 && Number.isFinite(referenceDuration);
         const part = youtube
             ? selectVideoPage(details, referenceDuration, {
                   automatic: matchInfo?.source === YOUTUBE_MULTIFACTOR_AUTO,
@@ -743,23 +750,25 @@ export default defineBackground(() => {
             : details;
         if (!part) throw new Error('无法确认对应分 P 或时长，请手动选择或粘贴带 ?p= 的链接');
         const { cid, duration } = part;
-        const lookup =
-            youtube && referenceDuration > 0 && Number.isFinite(referenceDuration)
-                ? findSponsorCuts({
-                      bvid,
-                      cid,
-                      duration,
-                      youtubeDuration: referenceDuration,
-                      description:
-                          details.pages?.length > 1 || details.videos > 1
-                              ? ''
-                              : simplifyMatchText(String(details.desc || ''))
-                  }).catch(() => null)
-                : Promise.resolve(null);
+        const lookup = canCompare
+            ? findSponsorCuts({
+                  bvid,
+                  cid,
+                  duration,
+                  youtubeDuration: referenceDuration,
+                  description:
+                      details.pages?.length > 1 || details.videos > 1
+                          ? ''
+                          : simplifyMatchText(String(details.desc || ''))
+              }).catch(() => null)
+            : Promise.resolve(null);
 
         // An older cache may already have been shifted by the retired service.
         // Only replace it with fresh source comments when an actual cut is found.
-        if (refresh && !(await lookup)?.length) return { sponsorCuts: await lookup };
+        if (refresh) {
+            const sponsorCuts = await lookup;
+            if (!sponsorCuts?.length) return { sponsorCuts, canCompare };
+        }
         const wbiKeys = await getWbiKeys();
         // 每段6分钟
         const segmentCount = Math.ceil(duration / 360);
@@ -820,6 +829,7 @@ export default defineBackground(() => {
         return {
             danmakus: syncDanmaku(formattedDanmakus, sponsorCuts),
             sponsorCuts,
+            canCompare,
             title,
             pic,
             author,
@@ -845,8 +855,9 @@ export default defineBackground(() => {
             cached.bvid,
             duration,
             { page },
-            { youtube: true, refresh: true }
+            { youtubeVideoId: videoId, refresh: true }
         );
+        if (!update.canCompare) return false;
         return withVideoWrite(videoId, async () => {
             const current = (await browser.storage.local.get(videoId))[videoId];
             if (
@@ -1796,7 +1807,7 @@ export default defineBackground(() => {
                 request.bvid,
                 request.youtubeVideoDuration,
                 usePage ? matchInfo : null,
-                { youtube: validYouTubeId(request.youtubeVideoId) }
+                { youtubeVideoId: request.youtubeVideoId }
             )
                 .then(async (data) => {
                     // 保存弹幕数据
@@ -1813,8 +1824,7 @@ export default defineBackground(() => {
                         matchSource: matchInfo.source || 'manual',
                         danmakus: data.danmakus,
                         sponsorCuts: data.sponsorCuts,
-                        sponsorCheckedAt:
-                            data.sponsorCuts || request.youtubeVideoDuration > 0 ? Date.now() : 0,
+                        sponsorCheckedAt: data.canCompare ? Date.now() : 0,
                         duration: data.duration,
                         timeOffset: 0,
                         lastUpdate: Date.now()
